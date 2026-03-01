@@ -1,0 +1,1805 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Search, Bookmark, BookOpen, Volume2, 
+  Mic, Edit3, Headphones, BookA, 
+  Check, X, Trash2, ArrowRight, RotateCcw,
+  Download, Upload, Settings, Sun, Moon
+} from 'lucide-react';
+
+// --- TIỆN ÍCH ---
+const capitalize = (str) => {
+  if (!str) return '';
+  return str.charAt(0).toUpperCase() + str.slice(1);
+};
+
+const speak = (text) => {
+  if ('speechSynthesis' in window) {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'en-US';
+    window.speechSynthesis.speak(utterance);
+  } else {
+    alert("Trình duyệt của bạn không hỗ trợ tính năng đọc giọng nói.");
+  }
+};
+
+const translateText = async (text) => {
+  if (!text) return '';
+  try {
+    const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t&q=${encodeURIComponent(text)}`);
+    const data = await res.json();
+    return data[0].map(item => item[0]).join('');
+  } catch (e) {
+    return text;
+  }
+};
+
+// Hàm gọi Gemini API
+const fetchGeminiWordInsights = async (word) => {
+  const apiKey = "";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  
+  const payload = {
+    contents: [{ parts: [{ text: `Phân tích từ tiếng Anh: "${word}"` }] }],
+    systemInstruction: { 
+      parts: [{ text: "Bạn là một giáo viên tiếng Anh sáng tạo, hài hước và am hiểu sâu sắc. Hãy giúp học sinh nhớ từ vựng." }] 
+    },
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          mnemonic: { type: "STRING", description: "Mẹo nhớ từ vựng cực kỳ dễ liên tưởng, có thể kết hợp âm thanh tương đồng trong tiếng Việt hoặc một hình ảnh hài hước." },
+          example: { type: "STRING", description: "Một câu ví dụ thực tế, giao tiếp tự nhiên có sử dụng từ này." },
+          translation: { type: "STRING", description: "Bản dịch tiếng Việt của câu ví dụ." },
+          nuance: { type: "STRING", description: "Chỉ ra sắc thái ý nghĩa hoặc phân biệt ngắn gọn từ này với một từ đồng nghĩa phổ biến (ví dụ: listen vs hear)." }
+        },
+        required: ["mnemonic", "example", "translation", "nuance"]
+      }
+    }
+  };
+
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  let lastError;
+
+  for (let i = 0; i <= delays.length; i++) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error(`Lỗi kết nối API: ${response.status}`);
+      const data = await response.json();
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) throw new Error("Không có phản hồi từ AI");
+      return JSON.parse(text);
+    } catch (error) {
+      lastError = error;
+      if (i < delays.length) {
+        await new Promise(resolve => setTimeout(resolve, delays[i]));
+      }
+    }
+  }
+  throw lastError;
+};
+
+const posMap = {
+  noun: 'Danh từ',
+  verb: 'Động từ',
+  adjective: 'Tính từ',
+  adverb: 'Trạng từ',
+  pronoun: 'Đại từ',
+  preposition: 'Giới từ',
+  conjunction: 'Liên từ',
+  interjection: 'Thán từ'
+};
+const translatePOS = (pos) => {
+  const vie = posMap[pos.toLowerCase()] || capitalize(pos);
+  return `${pos.toUpperCase()} - ${vie.toUpperCase()}`;
+};
+
+const editDistance = (s1, s2) => {
+  s1 = s1.toLowerCase();
+  s2 = s2.toLowerCase();
+  let costs = new Array();
+  for (let i = 0; i <= s1.length; i++) {
+    let lastValue = i;
+    for (let j = 0; j <= s2.length; j++) {
+      if (i === 0) costs[j] = j;
+      else {
+        if (j > 0) {
+          let newValue = costs[j - 1];
+          if (s1.charAt(i - 1) !== s2.charAt(j - 1))
+            newValue = Math.min(Math.min(newValue, lastValue), costs[j]) + 1;
+          costs[j - 1] = lastValue;
+          lastValue = newValue;
+        }
+      }
+    }
+    if (i > 0) costs[s2.length] = lastValue;
+  }
+  return costs[s2.length];
+};
+
+const calculateSimilarity = (s1, s2) => {
+  let longer = s1;
+  let shorter = s2;
+  if (s1.length < s2.length) { longer = s2; shorter = s1; }
+  let longerLength = longer.length;
+  if (longerLength === 0) return 1.0;
+  return (longerLength - editDistance(longer, shorter)) / parseFloat(longerLength);
+};
+
+// --- COMPONENT CHÍNH ---
+export default function App() {
+  const [activeTab, setActiveTab] = useState('search'); 
+  const [savedWords, setSavedWords] = useState([]);
+  const [searchHistory, setSearchHistory] = useState([]);
+  
+  // Biến đếm (key) để ép React render lại hoàn toàn Component khi bấm vào Tab
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const [isDarkMode, setIsDarkMode] = useState(() => {
+    return localStorage.getItem('english_app_theme') === 'dark';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('english_app_theme', isDarkMode ? 'dark' : 'light');
+  }, [isDarkMode]);
+
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('english_app_saved_words');
+      if (stored) setSavedWords(JSON.parse(stored));
+      
+      const storedHistory = localStorage.getItem('english_app_search_history');
+      if (storedHistory) setSearchHistory(JSON.parse(storedHistory));
+    } catch (e) {
+      console.log("Could not load from localStorage", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('english_app_saved_words', JSON.stringify(savedWords));
+    } catch (e) {
+      console.log("Could not save to localStorage", e);
+    }
+  }, [savedWords]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('english_app_search_history', JSON.stringify(searchHistory));
+    } catch (e) {
+      console.log("Could not save history", e);
+    }
+  }, [searchHistory]);
+
+  const toggleSaveWord = (wordData) => {
+    setSavedWords(prev => {
+      const exists = prev.find(w => w.word.toLowerCase() === wordData.word.toLowerCase());
+      if (exists) {
+        return prev.filter(w => w.word.toLowerCase() !== wordData.word.toLowerCase());
+      } else {
+        return [...prev, wordData];
+      }
+    });
+  };
+
+  const addSearchHistory = (word) => {
+    setSearchHistory(prev => {
+      const newHistory = [word, ...prev.filter(w => w.toLowerCase() !== word.toLowerCase())];
+      return newHistory.slice(0, 15);
+    });
+  };
+
+  const clearHistory = () => setSearchHistory([]);
+
+  const updateWordNote = (wordStr, newNote) => {
+    setSavedWords(prev => prev.map(w =>
+      w.word.toLowerCase() === wordStr.toLowerCase()
+        ? { ...w, customNote: newNote }
+        : w
+    ));
+  };
+
+  const handleExport = () => {
+    const data = { savedWords, searchHistory };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'QuaDepTrai_DuLieu.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImport = (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const data = JSON.parse(e.target.result);
+        if (data.savedWords) setSavedWords(data.savedWords);
+        if (data.searchHistory) setSearchHistory(data.searchHistory);
+        event.target.value = null;
+        alert('Phục hồi dữ liệu thành công!');
+      } catch (err) {
+        alert('Lỗi: File dữ liệu không hợp lệ!');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleTabChange = (tabName) => {
+    if (activeTab === tabName) {
+      // Nếu bấm lại vào chính tab hiện tại -> Ép làm mới (refresh) màn hình đó
+      setRefreshKey(prev => prev + 1);
+    } else {
+      // Đổi tab mới
+      setActiveTab(tabName);
+    }
+  };
+
+  return (
+    <div className={`${isDarkMode ? 'dark' : ''} h-screen w-full font-sans`}>
+      <div className="flex h-full w-full bg-gray-50 dark:bg-gray-900 transition-colors duration-200 overflow-hidden text-gray-900 dark:text-gray-100">
+        
+        {/* SIDEBAR DÀNH CHO WEB */}
+        <aside className="hidden md:flex flex-col w-72 bg-white dark:bg-gray-800 border-r border-gray-100 dark:border-gray-700 shadow-sm z-20 transition-colors duration-200">
+          <div className="p-8 border-b border-gray-100 dark:border-gray-700 flex flex-col items-center justify-center">
+            <div className="w-16 h-16 bg-indigo-600 dark:bg-indigo-500 rounded-2xl flex items-center justify-center mb-4 shadow-lg shadow-indigo-200 dark:shadow-none">
+              <BookOpen size={32} className="text-white" />
+            </div>
+            <h1 className="text-2xl font-black text-gray-800 dark:text-gray-100 tracking-wide">Quá Đẹp Trai</h1>
+          </div>
+          
+          <nav className="flex-1 p-4 space-y-2 mt-4">
+            <SidebarButton 
+              active={activeTab === 'search'} 
+              icon={<Search size={22} />} 
+              label="Tra từ vựng" 
+              onClick={() => handleTabChange('search')} 
+            />
+            <SidebarButton 
+              active={activeTab === 'saved'} 
+              icon={<Bookmark size={22} />} 
+              label="Từ đã lưu" 
+              onClick={() => handleTabChange('saved')} 
+              badge={savedWords.length}
+            />
+            <SidebarButton 
+              active={activeTab === 'review'} 
+              icon={<BookOpen size={22} />} 
+              label="Góc ôn tập" 
+              onClick={() => handleTabChange('review')} 
+            />
+          </nav>
+          
+          <div className="p-6 text-center text-xs text-gray-400 dark:text-gray-500 border-t border-gray-50 dark:border-gray-700">
+            Tích hợp công nghệ AI<br/>Giúp ghi nhớ siêu tốc
+          </div>
+        </aside>
+
+        {/* KHU VỰC NỘI DUNG CHÍNH */}
+        <div className="flex-1 flex flex-col h-screen overflow-hidden relative">
+          
+          {/* HEADER DÀNH CHO MOBILE */}
+          <header className="md:hidden bg-indigo-600 dark:bg-gray-800 text-white p-4 shadow-md z-10 flex items-center justify-between transition-colors duration-200">
+            <div className="w-16"></div> {/* Spacer */}
+            <h1 className="text-xl font-bold tracking-wide">Quá Đẹp Trai</h1>
+            <div className="flex items-center">
+              <ThemeSettingsControls 
+                isDarkMode={isDarkMode} 
+                setIsDarkMode={setIsDarkMode} 
+                onImport={handleImport} 
+                onExport={handleExport}
+                isMobile={true}
+              />
+            </div>
+          </header>
+
+          {/* CONTROLS DÀNH CHO DESKTOP */}
+          <div className="hidden md:block absolute top-6 right-8 z-50">
+            <ThemeSettingsControls 
+              isDarkMode={isDarkMode} 
+              setIsDarkMode={setIsDarkMode} 
+              onImport={handleImport} 
+              onExport={handleExport}
+              isMobile={false}
+            />
+          </div>
+
+          {/* NỘI DUNG TỪNG TAB */}
+          <main className="flex-1 overflow-y-auto p-4 md:p-8 lg:p-12">
+            <div className="max-w-4xl mx-auto h-full">
+              {activeTab === 'search' && (
+                <SearchTab 
+                  key={`search-${refreshKey}`} // Thêm key để ép refresh
+                  savedWords={savedWords} 
+                  toggleSaveWord={toggleSaveWord} 
+                  searchHistory={searchHistory}
+                  addSearchHistory={addSearchHistory}
+                  clearHistory={clearHistory}
+                  updateWordNote={updateWordNote}
+                />
+              )}
+              {activeTab === 'saved' && (
+                <SavedTab 
+                  key={`saved-${refreshKey}`} // Thêm key để ép refresh
+                  savedWords={savedWords} 
+                  toggleSaveWord={toggleSaveWord} 
+                  updateWordNote={updateWordNote}
+                />
+              )}
+              {activeTab === 'review' && (
+                <ReviewTab 
+                  key={`review-${refreshKey}`} // Thêm key để ép refresh
+                  savedWords={savedWords} 
+                />
+              )}
+            </div>
+          </main>
+
+          {/* BOTTOM NAV DÀNH CHO MOBILE */}
+          <nav className="md:hidden bg-white dark:bg-gray-800 border-t border-gray-100 dark:border-gray-700 flex justify-around p-3 pb-safe shadow-[0_-2px_10px_rgba(0,0,0,0.05)] z-10 transition-colors duration-200">
+            <NavButton 
+              active={activeTab === 'search'} 
+              icon={<Search size={24} />} 
+              label="Tra từ" 
+              onClick={() => handleTabChange('search')} 
+            />
+            <NavButton 
+              active={activeTab === 'saved'} 
+              icon={<Bookmark size={24} />} 
+              label="Đã lưu" 
+              onClick={() => handleTabChange('saved')} 
+              badge={savedWords.length}
+            />
+            <NavButton 
+              active={activeTab === 'review'} 
+              icon={<BookOpen size={24} />} 
+              label="Ôn tập" 
+              onClick={() => handleTabChange('review')} 
+            />
+          </nav>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// --- CONTROLS COMPONENT (Dark Mode & Settings) ---
+function ThemeSettingsControls({ isDarkMode, setIsDarkMode, onImport, onExport, isMobile }) {
+  const [showDropdown, setShowDropdown] = useState(false);
+  const fileRef = useRef(null);
+
+  const handleImportClick = () => {
+    fileRef.current?.click();
+    setShowDropdown(false);
+  };
+
+  const handleExportClick = () => {
+    onExport();
+    setShowDropdown(false);
+  };
+
+  const buttonClasses = isMobile 
+    ? "p-2 rounded-full text-indigo-100 hover:bg-indigo-500 dark:hover:bg-gray-700 transition-colors"
+    : "p-2.5 rounded-full text-gray-500 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-700 transition-colors";
+
+  return (
+    <div className="flex items-center gap-1 md:gap-2">
+      <button 
+        onClick={() => setIsDarkMode(!isDarkMode)} 
+        className={buttonClasses} 
+        title={isDarkMode ? "Chế độ sáng" : "Chế độ tối"}
+      >
+        {isDarkMode ? <Sun size={22} /> : <Moon size={22} />}
+      </button>
+      
+      <div className="relative">
+        <button 
+          onClick={() => setShowDropdown(!showDropdown)} 
+          className={buttonClasses} 
+          title="Cài đặt dữ liệu"
+        >
+          <Settings size={22} />
+        </button>
+        
+        {showDropdown && (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setShowDropdown(false)}></div>
+            <div className="absolute right-0 mt-2 w-48 bg-white dark:bg-gray-800 rounded-xl shadow-xl z-50 border border-gray-100 dark:border-gray-700 overflow-hidden origin-top-right animate-fade-in text-gray-800 dark:text-gray-200">
+              <button 
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-700 text-sm font-medium transition-colors" 
+                onClick={handleImportClick}
+              >
+                <Upload size={18} className="text-indigo-500 dark:text-indigo-400" /> Nhập dữ liệu
+              </button>
+              <button 
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-700 text-sm font-medium transition-colors border-t border-gray-50 dark:border-gray-700" 
+                onClick={handleExportClick}
+              >
+                <Download size={18} className="text-emerald-500 dark:text-emerald-400" /> Xuất dữ liệu
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+      <input type="file" accept=".json" ref={fileRef} onChange={(e) => { onImport(e); setShowDropdown(false); }} className="hidden" />
+    </div>
+  );
+}
+
+// --- CÁC TAB COMPONENTS ---
+
+function SearchTab({ savedWords, toggleSaveWord, searchHistory, addSearchHistory, clearHistory, updateWordNote }) {
+  const [query, setQuery] = useState('');
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const [isEditingNote, setIsEditingNote] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  
+  const [aiData, setAiData] = useState(null);
+  const [isAiLoading, setIsAiLoading] = useState(false);
+  const [aiError, setAiError] = useState('');
+
+  useEffect(() => {
+    setIsEditingNote(false);
+    setAiData(null);
+    setAiError('');
+    setIsAiLoading(false);
+  }, [result]);
+
+  const handleSearch = async (e, searchWord) => {
+    e?.preventDefault();
+    const wordToSearch = searchWord || query.trim();
+    if (!wordToSearch) return;
+
+    if (searchWord) setQuery(searchWord); 
+
+    setLoading(true);
+    setError('');
+    setResult(null);
+
+    try {
+      const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${wordToSearch}`);
+      if (!response.ok) {
+        throw new Error('Không tìm thấy từ này.');
+      }
+      const data = await response.json();
+      
+      const wordData = data[0];
+      const phonetic = wordData.phonetic || wordData.phonetics?.find(p => p.text)?.text || '';
+      
+      let parsedMeanings = [];
+      for (const m of wordData.meanings) {
+        const topDefs = m.definitions.slice(0, 3); 
+        let translatedDefs = [];
+        
+        for (const def of topDefs) {
+          const vietnameseDef = await translateText(def.definition);
+          const vietnameseExample = def.example ? await translateText(def.example) : '';
+          
+          translatedDefs.push({
+            originalDef: def.definition,
+            vietnameseDef,
+            originalExample: def.example,
+            vietnameseExample
+          });
+        }
+        
+        parsedMeanings.push({
+          partOfSpeech: translatePOS(m.partOfSpeech),
+          definitions: translatedDefs
+        });
+      }
+
+      setResult({
+        word: wordData.word,
+        phonetic: phonetic,
+        meanings: parsedMeanings,
+        shortMeaning: parsedMeanings[0]?.definitions[0]?.vietnameseDef || ''
+      });
+      
+      addSearchHistory(wordData.word);
+    } catch (err) {
+      setError('Không tìm thấy từ này trong từ điển. Vui lòng thử lại!');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCallAI = async () => {
+    if (!result) return;
+    setIsAiLoading(true);
+    setAiError('');
+    try {
+      const insight = await fetchGeminiWordInsights(result.word);
+      setAiData(insight);
+    } catch (err) {
+      setAiError('Rất tiếc, AI đang bận. Vui lòng thử lại sau nhé!');
+    } finally {
+      setIsAiLoading(false);
+    }
+  };
+
+  const savedWordData = result ? savedWords.find(w => w.word.toLowerCase() === result.word.toLowerCase()) : null;
+  const isSaved = !!savedWordData;
+
+  const handleSaveNote = () => {
+    if (!isSaved) {
+      toggleSaveWord({ ...result, customNote: noteText });
+    } else {
+      updateWordNote(result.word, noteText);
+    }
+    setIsEditingNote(false);
+  };
+
+  return (
+    <div className="space-y-8 max-w-3xl mx-auto">
+      <div className="text-center md:text-left mb-6">
+        <h2 className="text-2xl font-bold text-gray-800 dark:text-gray-100 hidden md:block">Tra cứu từ vựng</h2>
+        <p className="text-gray-500 dark:text-gray-400 text-sm mt-1 hidden md:block">Tra cứu, dịch nghĩa và ghi chú cực nhanh</p>
+      </div>
+
+      <form onSubmit={handleSearch} className="relative shadow-sm rounded-2xl group">
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Nhập từ tiếng Anh..."
+          className="w-full p-5 pr-14 text-lg rounded-2xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:ring-4 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all"
+        />
+        <button 
+          type="submit" 
+          className="absolute right-3 top-1/2 -translate-y-1/2 bg-indigo-600 dark:bg-indigo-500 text-white p-3 rounded-xl hover:bg-indigo-700 dark:hover:bg-indigo-600 transition-colors shadow-sm"
+        >
+          <Search size={20} />
+        </button>
+      </form>
+
+      {loading && (
+        <div className="flex flex-col items-center justify-center text-indigo-600 dark:text-indigo-400 py-12">
+          <div className="animate-spin rounded-full h-10 w-10 border-b-4 border-indigo-600 dark:border-indigo-400 mb-4"></div>
+          <p className="font-medium animate-pulse text-gray-500 dark:text-gray-400">Đang tìm từ vựng...</p>
+        </div>
+      )}
+
+      {error && (
+        <div className="bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 p-6 rounded-2xl text-center font-medium border border-red-100 dark:border-red-800 shadow-sm">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="bg-white dark:bg-gray-800 rounded-3xl p-6 md:p-8 shadow-sm border border-gray-100 dark:border-gray-700 animate-fade-in transition-colors">
+          <div className="flex flex-col md:flex-row md:justify-between md:items-start mb-6 gap-4 border-b border-gray-50 dark:border-gray-700 pb-6">
+            <div>
+              <h2 className="text-4xl font-black text-gray-900 dark:text-white tracking-tight">
+                {capitalize(result.word)}
+              </h2>
+              {result.phonetic && (
+                <p className="text-indigo-500 dark:text-indigo-400 mt-2 text-lg font-medium">{result.phonetic}</p>
+              )}
+            </div>
+            
+            <div className="flex gap-2 self-start">
+              <button 
+                onClick={() => speak(result.word)}
+                className="p-3 bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400 rounded-xl hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors"
+                title="Đọc từ"
+              >
+                <Volume2 size={24} />
+              </button>
+              <button
+                onClick={() => {
+                  setNoteText(savedWordData?.customNote || '');
+                  setIsEditingNote(true);
+                }}
+                className="p-3 bg-amber-50 dark:bg-amber-900/30 text-amber-500 dark:text-amber-400 rounded-xl hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors"
+                title={savedWordData?.customNote ? 'Sửa ghi chú' : 'Thêm ghi chú'}
+              >
+                <Edit3 size={24} />
+              </button>
+              <button 
+                onClick={() => toggleSaveWord(result)}
+                className={`p-3 rounded-xl transition-colors ${
+                  isSaved ? 'bg-pink-50 dark:bg-pink-900/30 text-pink-500 dark:text-pink-400 border border-pink-100 dark:border-pink-800' : 'bg-gray-50 dark:bg-gray-700 text-gray-400 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600 border border-gray-100 dark:border-gray-600'
+                }`}
+                title={isSaved ? "Bỏ lưu" : "Lưu từ"}
+              >
+                <Bookmark size={24} className={isSaved ? "fill-current" : ""} />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-6">
+            {result.meanings && result.meanings.map((m, idx) => (
+              <div key={idx} className="bg-gray-50/50 dark:bg-gray-700/30 p-5 rounded-2xl border border-gray-100 dark:border-gray-700">
+                <span className="inline-block px-3 py-1 bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 text-xs font-bold rounded-lg uppercase tracking-wider mb-4 shadow-sm">
+                  {m.partOfSpeech}
+                </span>
+                <ul className="space-y-5">
+                  {m.definitions.map((def, dIdx) => (
+                    <li key={dIdx} className="text-sm">
+                      <div className="flex gap-3">
+                        <span className="font-bold text-gray-300 dark:text-gray-500 mt-0.5 text-lg">{dIdx + 1}.</span>
+                        <div className="flex-1">
+                          <p className="text-gray-900 dark:text-gray-100 font-semibold text-base mb-1">{def.vietnameseDef}</p>
+                          <p className="text-gray-500 dark:text-gray-400 italic mb-3">{def.originalDef}</p>
+                          {def.originalExample && (
+                            <div className="pl-4 border-l-4 border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-900/20 p-3 rounded-r-xl">
+                              <p className="text-gray-800 dark:text-gray-200 font-medium">VD: {def.vietnameseExample}</p>
+                              <p className="text-gray-500 dark:text-gray-400 italic mt-1 text-sm">"{def.originalExample}"</p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+            
+            {!result.meanings && (
+              <>
+                <span className="inline-block px-2 py-1 bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-semibold rounded uppercase tracking-wider mb-2">
+                  {result.partOfSpeech}
+                </span>
+                <p className="text-gray-700 dark:text-gray-300 leading-relaxed text-lg">
+                  {result.meaning}
+                </p>
+              </>
+            )}
+          </div>
+
+          {/* GHI CHÚ TẠI TRANG TRA TỪ */}
+          {(isEditingNote || savedWordData?.customNote) && (
+            <div className="mt-8 pt-6 border-t border-gray-100 dark:border-gray-700">
+              {isEditingNote ? (
+                <div className="flex flex-col gap-3 animate-fade-in">
+                  <h3 className="text-sm font-bold text-amber-600 dark:text-amber-400 flex items-center gap-2 uppercase tracking-wide">
+                    <Edit3 size={16} /> Nhập ghi chú của bạn
+                  </h3>
+                  <textarea
+                    className="w-full p-4 border border-amber-200 dark:border-amber-700/50 rounded-xl text-base outline-none focus:border-amber-400 dark:focus:border-amber-500 focus:ring-4 focus:ring-amber-100 dark:focus:ring-amber-900/30 transition-all resize-none min-h-[100px] bg-amber-50/50 dark:bg-amber-900/10 shadow-inner dark:text-gray-200"
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder="Mẹo nhớ, ví dụ riêng..."
+                    autoFocus
+                  />
+                  <div className="flex justify-end gap-2 mt-2">
+                    <button
+                      onClick={() => setIsEditingNote(false)}
+                      className="px-5 py-2.5 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 rounded-xl font-bold transition-colors"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      onClick={handleSaveNote}
+                      className="px-5 py-2.5 bg-amber-500 hover:bg-amber-600 dark:bg-amber-600 dark:hover:bg-amber-500 text-white rounded-xl font-bold transition-colors shadow-md shadow-amber-200 dark:shadow-none"
+                    >
+                      Lưu ghi chú
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 p-5 rounded-2xl relative shadow-sm">
+                  <h3 className="text-xs font-black text-amber-600 dark:text-amber-500 flex items-center gap-2 mb-3 uppercase tracking-wider">
+                    <Edit3 size={16} /> Ghi chú cá nhân
+                  </h3>
+                  <p className="text-amber-900 dark:text-amber-100 text-base font-medium whitespace-pre-wrap leading-relaxed">{savedWordData.customNote}</p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* AI SECTION */}
+          <div className="mt-8 pt-8 border-t border-gray-100 dark:border-gray-700">
+            {!aiData && !isAiLoading && (
+              <button
+                onClick={handleCallAI}
+                className="w-full py-5 bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-700 hover:to-fuchsia-700 text-white font-bold text-lg rounded-2xl shadow-lg transition-all flex justify-center items-center gap-3 active:scale-95"
+              >
+                ✨ Học Sâu Cùng AI (Mẹo nhớ & Sắc thái)
+              </button>
+            )}
+
+            {isAiLoading && (
+              <div className="bg-gradient-to-br from-violet-50 to-fuchsia-50 dark:from-violet-900/20 dark:to-fuchsia-900/20 p-8 rounded-2xl flex flex-col items-center justify-center border border-fuchsia-100 dark:border-fuchsia-800/30 animate-fade-in shadow-inner">
+                <div className="animate-spin rounded-full h-10 w-10 border-b-4 border-fuchsia-500 dark:border-fuchsia-400 mb-4"></div>
+                <p className="font-bold text-fuchsia-700 dark:text-fuchsia-300 animate-pulse text-lg">✨ AI đang suy nghĩ mẹo học hay...</p>
+              </div>
+            )}
+
+            {aiError && (
+              <div className="bg-red-50 dark:bg-red-900/30 text-red-500 dark:text-red-400 p-6 rounded-2xl text-center font-medium border border-red-100 dark:border-red-800">
+                {aiError}
+              </div>
+            )}
+
+            {aiData && (
+              <div className="bg-gradient-to-br from-violet-50 to-fuchsia-50 dark:from-violet-900/20 dark:to-fuchsia-900/20 p-6 md:p-8 rounded-2xl border border-fuchsia-200 dark:border-fuchsia-800/30 animate-fade-in space-y-6 shadow-sm">
+                <h3 className="font-black text-fuchsia-800 dark:text-fuchsia-300 flex items-center gap-2 text-xl border-b border-fuchsia-200/50 dark:border-fuchsia-700/50 pb-4">
+                  ✨ Góc Nhìn Từ AI
+                </h3>
+                
+                <div>
+                  <span className="text-xs font-black text-violet-600 dark:text-violet-400 uppercase tracking-wider block mb-2 bg-white/50 dark:bg-gray-800/50 w-fit px-2 py-1 rounded">Mẹo nhớ từ cực nhanh</span>
+                  <p className="text-gray-900 dark:text-gray-100 font-medium leading-relaxed">{aiData.mnemonic}</p>
+                </div>
+                
+                <div className="bg-white dark:bg-gray-800 p-5 rounded-xl border border-fuchsia-100 dark:border-fuchsia-800/30 shadow-sm">
+                  <span className="text-xs font-black text-violet-600 dark:text-violet-400 uppercase tracking-wider block mb-2">Ví dụ thực tế</span>
+                  <p className="text-gray-900 dark:text-gray-100 font-bold text-lg leading-relaxed">{aiData.example}</p>
+                  <p className="text-gray-500 dark:text-gray-400 italic mt-2">{aiData.translation}</p>
+                </div>
+
+                <div>
+                  <span className="text-xs font-black text-violet-600 dark:text-violet-400 uppercase tracking-wider block mb-2 bg-white/50 dark:bg-gray-800/50 w-fit px-2 py-1 rounded">Sắc thái / Phân biệt</span>
+                  <p className="text-gray-900 dark:text-gray-100 font-medium leading-relaxed">{aiData.nuance}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      
+      {!result && !loading && !error && (
+        <div className="py-12">
+          {searchHistory.length > 0 ? (
+            <div className="animate-fade-in">
+              <div className="flex justify-between items-center mb-6">
+                <h3 className="text-sm font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Lịch sử tra từ</h3>
+                <button 
+                  onClick={clearHistory} 
+                  className="text-sm font-medium text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 transition-colors bg-white dark:bg-gray-800 px-3 py-1 rounded-full shadow-sm"
+                >
+                  Xóa tất cả
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-3">
+                {searchHistory.map((word, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => handleSearch(null, word)}
+                    className="px-5 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-full text-gray-700 dark:text-gray-200 hover:bg-indigo-50 dark:hover:bg-gray-700 hover:text-indigo-700 dark:hover:text-white transition-all font-semibold shadow-sm hover:shadow-md"
+                  >
+                    {word}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="text-center text-gray-400 dark:text-gray-500 py-20 flex flex-col items-center bg-white dark:bg-gray-800 rounded-3xl border border-dashed border-gray-200 dark:border-gray-700">
+              <div className="w-24 h-24 bg-gray-50 dark:bg-gray-700/50 rounded-full flex items-center justify-center mb-6">
+                <Search size={48} className="text-gray-300 dark:text-gray-500" />
+              </div>
+              <p className="text-lg font-medium">Nhập một từ vào thanh tìm kiếm để bắt đầu</p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SavedTab({ savedWords, toggleSaveWord, updateWordNote }) {
+  const [editingWord, setEditingWord] = useState(null);
+  const [editNoteValue, setEditNoteValue] = useState('');
+
+  const startEdit = (item) => {
+    setEditingWord(item.word);
+    setEditNoteValue(item.customNote || '');
+  };
+
+  const saveEdit = (wordStr) => {
+    updateWordNote(wordStr, editNoteValue);
+    setEditingWord(null);
+  };
+
+  if (savedWords.length === 0) {
+    return (
+      <div className="flex flex-col h-full max-w-4xl mx-auto">
+        <div className="flex flex-col items-center justify-center flex-1 text-gray-400 dark:text-gray-500 py-20 bg-white dark:bg-gray-800 rounded-3xl border border-dashed border-gray-200 dark:border-gray-700">
+          <Bookmark size={80} className="mb-6 opacity-20" />
+          <p className="text-xl font-bold text-gray-500 dark:text-gray-400">Danh sách từ vựng trống</p>
+          <p className="mt-2 text-gray-400 dark:text-gray-500">Hãy tra từ và lưu lại để ôn tập mỗi ngày nhé!</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6 max-w-4xl mx-auto">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8 bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700">
+        <div>
+          <h2 className="text-2xl font-black text-gray-800 dark:text-gray-100 flex items-center gap-3">
+            Từ vựng của bạn
+            <span className="bg-indigo-100 dark:bg-indigo-900/50 text-indigo-800 dark:text-indigo-300 text-sm font-bold px-3 py-1 rounded-full">
+              {savedWords.length} từ
+            </span>
+          </h2>
+        </div>
+      </div>
+      
+      <div className="grid grid-cols-1 gap-4">
+        {savedWords.map((item, idx) => (
+          <div key={idx} className="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700 flex flex-col gap-4 transition-all hover:shadow-md">
+            <div className="flex justify-between items-start border-b border-gray-50 dark:border-gray-700 pb-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <h3 className="font-black text-2xl text-gray-900 dark:text-white tracking-tight">{capitalize(item.word)}</h3>
+                {item.phonetic && <span className="text-gray-400 dark:text-gray-400 font-medium text-lg bg-gray-50 dark:bg-gray-700 px-3 py-1 rounded-lg">{item.phonetic}</span>}
+                <div className="flex gap-2 ml-1">
+                  <button 
+                    onClick={() => speak(item.word)}
+                    className="p-2 text-indigo-500 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg transition-colors"
+                    title="Đọc"
+                  >
+                    <Volume2 size={20} />
+                  </button>
+                  <button 
+                    onClick={() => startEdit(item)}
+                    className="p-2 text-amber-500 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 rounded-lg transition-colors"
+                    title="Sửa nghĩa / Thêm ghi chú"
+                  >
+                    <Edit3 size={20} />
+                  </button>
+                </div>
+              </div>
+              <button 
+                onClick={() => toggleSaveWord(item)}
+                className="p-2 text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-500 dark:hover:text-red-400 rounded-lg transition-colors shrink-0 ml-2"
+                title="Xóa"
+              >
+                <Trash2 size={20} />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-4 pl-2">
+              {item.meanings ? (
+                item.meanings.map((m, mIdx) => (
+                  <div key={mIdx}>
+                    <p className="text-indigo-500 dark:text-indigo-400 font-bold uppercase tracking-wider text-xs mb-2 bg-indigo-50 dark:bg-indigo-900/30 w-fit px-2 py-1 rounded">{m.partOfSpeech}</p>
+                    <ul className="list-disc pl-6 space-y-2">
+                      {m.definitions.map((def, dIdx) => (
+                        <li key={dIdx} className="text-gray-800 dark:text-gray-200 font-medium text-base">
+                          {def.vietnameseDef}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))
+              ) : (
+                <div>
+                  <p className="text-indigo-500 dark:text-indigo-400 font-bold uppercase tracking-wider text-xs mb-2 bg-indigo-50 dark:bg-indigo-900/30 w-fit px-2 py-1 rounded">{item.partOfSpeech || 'Từ vựng'}</p>
+                  <ul className="list-disc pl-6 space-y-2">
+                    <li className="text-gray-800 dark:text-gray-200 font-medium text-base">{item.shortMeaning || item.meaning}</li>
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            {editingWord !== item.word && item.customNote && (
+              <div className="mt-2 bg-amber-50 dark:bg-amber-900/20 text-amber-900 dark:text-amber-100 text-base font-medium p-4 rounded-xl border border-amber-200 dark:border-amber-800/50">
+                <span className="font-black text-amber-700 dark:text-amber-500 uppercase text-xs tracking-wider mr-2 bg-amber-200/50 dark:bg-amber-800/50 px-2 py-1 rounded">Ghi chú</span> 
+                {item.customNote}
+              </div>
+            )}
+
+            {editingWord === item.word && (
+              <div className="flex flex-col gap-3 mt-4 pt-4 border-t border-gray-100 dark:border-gray-700 animate-fade-in">
+                <textarea
+                  className="w-full p-4 border border-amber-200 dark:border-amber-700/50 rounded-xl text-base outline-none focus:border-amber-400 dark:focus:border-amber-500 focus:ring-4 focus:ring-amber-100 dark:focus:ring-amber-900/30 transition-all resize-none min-h-[100px] bg-amber-50 dark:bg-amber-900/10 dark:text-gray-200"
+                  value={editNoteValue}
+                  onChange={(e) => setEditNoteValue(e.target.value)}
+                  placeholder="Nhập ghi chú theo ý bạn (có thể nhấn Enter để xuống dòng)..."
+                  autoFocus
+                />
+                <div className="flex justify-end gap-2">
+                  <button 
+                    onClick={() => setEditingWord(null)} 
+                    className="bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 px-5 py-2.5 rounded-xl font-bold transition-colors"
+                  >
+                    Hủy
+                  </button>
+                  <button 
+                    onClick={() => saveEdit(item.word)} 
+                    className="bg-amber-500 dark:bg-amber-600 hover:bg-amber-600 dark:hover:bg-amber-500 text-white px-5 py-2.5 rounded-xl font-bold transition-colors shadow-md shadow-amber-200 dark:shadow-none"
+                  >
+                    Lưu ghi chú
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ReviewTab({ savedWords }) {
+  const [reviewMode, setReviewMode] = useState(null); 
+
+  if (savedWords.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full text-gray-400 dark:text-gray-500 py-20 text-center max-w-4xl mx-auto bg-white dark:bg-gray-800 rounded-3xl border border-dashed border-gray-200 dark:border-gray-700">
+        <BookOpen size={80} className="mb-6 opacity-20" />
+        <p className="text-xl text-gray-600 dark:text-gray-300 font-bold">Bạn cần có từ vựng để ôn tập.</p>
+        <p className="text-base mt-2">Hãy sang mục "Tra từ" và lưu ít nhất 1 từ nhé.</p>
+      </div>
+    );
+  }
+
+  if (!reviewMode) {
+    return (
+      <div className="space-y-8 animate-fade-in max-w-5xl mx-auto">
+        <div className="text-center md:text-left bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700">
+          <h2 className="text-2xl font-black text-gray-800 dark:text-gray-100">Chọn kỹ năng ôn tập</h2>
+          <p className="text-gray-500 dark:text-gray-400 mt-2">Đa dạng bài tập giúp bạn nhớ lâu hơn</p>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
+          <ReviewOptionCard 
+            icon={<Headphones size={36} className="text-blue-500 dark:text-blue-400" />}
+            title="Nghe"
+            desc="Luyện nghe phát âm"
+            onClick={() => setReviewMode('listen')}
+            color="bg-blue-50 dark:bg-blue-900/20 border-blue-100 dark:border-blue-800/30 hover:bg-blue-100 dark:hover:bg-blue-900/40"
+          />
+          <ReviewOptionCard 
+            icon={<Mic size={36} className="text-emerald-500 dark:text-emerald-400" />}
+            title="Nói"
+            desc="Luyện phát âm chuẩn"
+            onClick={() => setReviewMode('speak')}
+            color="bg-emerald-50 dark:bg-emerald-900/20 border-emerald-100 dark:border-emerald-800/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+          />
+          <ReviewOptionCard 
+            icon={<BookA size={36} className="text-amber-500 dark:text-amber-400" />}
+            title="Đọc"
+            desc="Trắc nghiệm nghĩa"
+            onClick={() => setReviewMode('read')}
+            color="bg-amber-50 dark:bg-amber-900/20 border-amber-100 dark:border-amber-800/30 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+          />
+          <ReviewOptionCard 
+            icon={<Edit3 size={36} className="text-purple-500 dark:text-purple-400" />}
+            title="Viết"
+            desc="Luyện chính tả"
+            onClick={() => setReviewMode('write')}
+            color="bg-purple-50 dark:bg-purple-900/20 border-purple-100 dark:border-purple-800/30 hover:bg-purple-100 dark:hover:bg-purple-900/40"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col max-w-4xl mx-auto w-full">
+      <button 
+        onClick={() => setReviewMode(null)}
+        className="text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white flex items-center gap-2 mb-8 font-bold text-base transition-colors bg-white dark:bg-gray-800 w-fit px-4 py-2 rounded-xl border border-gray-200 dark:border-gray-700 shadow-sm"
+      >
+        <ArrowRight size={18} className="rotate-180" /> Quay lại chọn kỹ năng
+      </button>
+      
+      <div className="flex-1 bg-white dark:bg-gray-800 rounded-3xl p-6 md:p-10 shadow-sm border border-gray-100 dark:border-gray-700 flex flex-col">
+        {reviewMode === 'listen' && <ListenGame words={savedWords} />}
+        {reviewMode === 'speak' && <SpeakGame words={savedWords} />}
+        {reviewMode === 'read' && <ReadGame words={savedWords} />}
+        {reviewMode === 'write' && <WriteGame words={savedWords} />}
+      </div>
+    </div>
+  );
+}
+
+// --- CÁC MINI GAME ÔN TẬP ---
+
+const shuffleArray = (array) => {
+  const newArr = [...array];
+  for (let i = newArr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [newArr[i], newArr[j]] = [newArr[j], newArr[i]];
+  }
+  return newArr;
+};
+
+function GameFinished({ score10, onRestart }) {
+  let message = "";
+  let emoji = "";
+  
+  if (score10 >= 10) { 
+    message = "Tuyệt đỉnh! Không sai một li."; emoji = "🏆"; 
+  } else if (score10 >= 8) { 
+    message = "Rất xuất sắc! Bạn nắm bài rất chắc."; emoji = "🌟"; 
+  } else if (score10 >= 5) { 
+    message = "Khá tốt! Cố gắng ôn lại một chút để hoàn hảo hơn nhé."; emoji = "👍"; 
+  } else { 
+    message = "Đừng nản chí! Hãy kiên trì ôn tập thêm để cải thiện nhé."; emoji = "💪"; 
+  }
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 space-y-6 animate-fade-in w-full">
+      <div className="text-8xl mb-2 animate-bounce">{emoji}</div>
+      <h3 className="text-3xl font-black text-gray-800 dark:text-gray-100 text-center">Hoàn thành bài tập!</h3>
+      
+      <div className="bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-100 dark:border-indigo-800 p-8 rounded-3xl text-center w-full max-w-sm">
+        <p className="text-indigo-400 dark:text-indigo-500 font-bold mb-2 uppercase tracking-widest text-sm">Điểm số của bạn</p>
+        <p className="text-7xl font-black text-indigo-600 dark:text-indigo-400 mb-4">{score10}<span className="text-3xl text-indigo-300 dark:text-indigo-600">/10</span></p>
+        <p className="text-indigo-900 dark:text-indigo-200 font-medium text-lg leading-snug">{message}</p>
+      </div>
+      
+      <button
+        onClick={onRestart}
+        className="mt-8 px-8 py-4 bg-indigo-600 dark:bg-indigo-500 text-white font-bold text-lg rounded-2xl hover:bg-indigo-700 dark:hover:bg-indigo-600 flex justify-center items-center gap-3 shadow-xl shadow-indigo-200 dark:shadow-none transition-transform active:scale-95"
+      >
+        <RotateCcw size={24} /> Ôn tập lại vòng mới
+      </button>
+    </div>
+  );
+}
+
+function ListenGame({ words }) {
+  const [shuffledWords, setShuffledWords] = useState(() => shuffleArray([...words]));
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [input, setInput] = useState('');
+  const [status, setStatus] = useState('idle'); 
+  const [correctCount, setCorrectCount] = useState(0);
+  const [isFinished, setIsFinished] = useState(false);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (!isFinished && shuffledWords[currentIdx]) {
+      speak(shuffledWords[currentIdx].word);
+    }
+  }, [currentIdx, isFinished, shuffledWords]);
+
+  useEffect(() => {
+    if (status === 'idle' && inputRef.current) {
+      inputRef.current.focus();
+    }
+  }, [currentIdx, status]);
+
+  // Thêm sự kiện lắng nghe toàn màn hình cho phím Enter
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Enter' && status !== 'idle') {
+        e.preventDefault();
+        nextWord();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [status, currentIdx, shuffledWords.length]);
+
+  if (isFinished) {
+    const score10 = Math.round((correctCount / words.length) * 10);
+    return <GameFinished score10={score10} onRestart={() => { 
+      setShuffledWords(shuffleArray([...words])); 
+      setCurrentIdx(0); 
+      setCorrectCount(0);
+      setIsFinished(false); 
+      setStatus('idle'); 
+      setInput(''); 
+    }} />;
+  }
+
+  const currentWord = shuffledWords[currentIdx];
+  const playWord = () => speak(currentWord.word);
+
+  const checkAnswer = (e) => {
+    e.preventDefault();
+    if (status === 'correct' || status === 'skipped') {
+      nextWord();
+      return;
+    }
+    
+    if (input.trim().toLowerCase() === currentWord.word.toLowerCase()) {
+      setStatus('correct');
+      setCorrectCount(prev => prev + 1);
+    } else {
+      setStatus('wrong');
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  };
+
+  const skipWord = () => {
+    setStatus('skipped');
+  };
+
+  const nextWord = () => {
+    setInput('');
+    setStatus('idle');
+    if (currentIdx + 1 < shuffledWords.length) {
+      setCurrentIdx((prev) => prev + 1);
+    } else {
+      setIsFinished(true);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 space-y-10 w-full max-w-lg mx-auto">
+      <div className="text-center w-full">
+        <div className="mb-6">
+          <span className="text-sm font-black text-blue-600 dark:text-blue-400 bg-blue-100 dark:bg-blue-900/50 px-4 py-2 rounded-full tracking-widest">
+            CÂU {currentIdx + 1} / {shuffledWords.length}
+          </span>
+        </div>
+        <h3 className="text-2xl font-bold text-gray-700 dark:text-gray-200 mb-8">Nghe âm thanh và viết lại</h3>
+        <button 
+          onClick={playWord}
+          className="w-32 h-32 bg-blue-500 text-white rounded-full flex items-center justify-center hover:bg-blue-600 shadow-xl shadow-blue-200 dark:shadow-none transition-all hover:scale-110 active:scale-95 mx-auto"
+        >
+          <Volume2 size={56} />
+        </button>
+      </div>
+
+      <form onSubmit={checkAnswer} className="w-full space-y-5">
+        <input
+          ref={inputRef}
+          type="text"
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (status === 'wrong') setStatus('idle');
+          }}
+          placeholder="Gõ từ bạn nghe được vào đây..."
+          className={`w-full p-5 text-center text-2xl font-bold rounded-2xl border-4 outline-none transition-colors shadow-inner bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+            status === 'wrong' ? 'border-red-400 dark:border-red-600 focus:border-red-500' : 'border-gray-100 dark:border-gray-600 focus:border-blue-500 dark:focus:border-blue-400'
+          }`}
+          disabled={status === 'correct' || status === 'skipped'}
+        />
+        
+        {status === 'idle' && (
+          <div className="flex gap-3">
+            <button type="submit" className="flex-1 p-5 bg-gray-900 dark:bg-gray-600 text-white text-xl font-bold rounded-2xl hover:bg-gray-800 dark:hover:bg-gray-500 transition-colors">
+              Kiểm tra
+            </button>
+            <button type="button" onClick={skipWord} className="px-6 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 text-xl font-bold rounded-2xl hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
+              Bỏ qua
+            </button>
+          </div>
+        )}
+        
+        {status === 'correct' && (
+          <div className="animate-fade-in space-y-5 text-center">
+            <p className="text-green-600 dark:text-green-400 font-bold text-xl flex items-center justify-center gap-2 bg-green-50 dark:bg-green-900/30 p-4 rounded-2xl border border-green-100 dark:border-green-800/50">
+              <Check size={28} /> Chính xác! ({capitalize(currentWord.word)})
+            </p>
+            <button type="button" onClick={nextWord} className="w-full p-5 bg-blue-500 dark:bg-blue-600 text-white text-xl font-bold rounded-2xl hover:bg-blue-600 dark:hover:bg-blue-500 transition-colors shadow-lg shadow-blue-200 dark:shadow-none">
+              {currentIdx + 1 === shuffledWords.length ? 'Hoàn thành bài tập! (Enter)' : 'Sang câu tiếp theo (Enter)'}
+            </button>
+          </div>
+        )}
+
+        {status === 'wrong' && (
+          <p className="text-red-500 dark:text-red-400 font-bold text-lg text-center flex items-center justify-center gap-2 animate-shake bg-red-50 dark:bg-red-900/30 p-4 rounded-2xl border border-red-100 dark:border-red-800/50">
+            <X size={24} /> Sai mất rồi, bạn hãy gõ lại nhé! Hoặc bấm "Bỏ qua".
+          </p>
+        )}
+
+        {status === 'skipped' && (
+          <div className="animate-fade-in space-y-5 text-center">
+            <p className="text-amber-600 dark:text-amber-400 font-bold text-xl flex items-center justify-center gap-2 bg-amber-50 dark:bg-amber-900/30 p-4 rounded-2xl border border-amber-100 dark:border-amber-800/50">
+              <X size={28} /> Đã bỏ qua. Đáp án đúng là: {capitalize(currentWord.word)}
+            </p>
+            <button type="button" onClick={nextWord} className="w-full p-5 bg-amber-500 dark:bg-amber-600 text-white text-xl font-bold rounded-2xl hover:bg-amber-600 dark:hover:bg-amber-500 transition-colors shadow-lg shadow-amber-200 dark:shadow-none">
+              {currentIdx + 1 === shuffledWords.length ? 'Hoàn thành bài tập! (Enter)' : 'Sang câu tiếp theo (Enter)'}
+            </button>
+          </div>
+        )}
+      </form>
+    </div>
+  );
+}
+
+function SpeakGame({ words }) {
+  const [shuffledWords, setShuffledWords] = useState(() => shuffleArray([...words]));
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [isListening, setIsListening] = useState(false);
+  const [transcript, setTranscript] = useState('');
+  const [score, setScore] = useState(null);
+  const [totalScore, setTotalScore] = useState(0); 
+  const [isSkipped, setIsSkipped] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [isFinished, setIsFinished] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Enter' && (score !== null || isSkipped)) {
+        e.preventDefault();
+        nextWord();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [score, isSkipped, currentIdx, shuffledWords.length]);
+
+  if (isFinished) {
+    const score10 = Math.round(totalScore / words.length);
+    return <GameFinished score10={score10} onRestart={() => { 
+      setShuffledWords(shuffleArray([...words])); 
+      setCurrentIdx(0);
+      setTotalScore(0);
+      setIsFinished(false); 
+    }} />;
+  }
+
+  const currentWord = shuffledWords[currentIdx];
+
+  const nextWord = () => {
+    setTranscript('');
+    setScore(null);
+    setIsSkipped(false);
+    setErrorMsg('');
+    if (currentIdx + 1 < shuffledWords.length) {
+      setCurrentIdx((prev) => prev + 1);
+    } else {
+      setIsFinished(true);
+    }
+  };
+
+  const startListening = () => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setErrorMsg('Trình duyệt của bạn không hỗ trợ micro. Hãy dùng Chrome hoặc Edge trên máy tính nhé!');
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      setIsListening(true);
+      setTranscript('');
+      setScore(null);
+      setErrorMsg('');
+    };
+
+    recognition.onresult = (event) => {
+      const result = event.results[0][0].transcript;
+      setTranscript(result);
+      
+      const sim = calculateSimilarity(currentWord.word, result);
+      const finalScore = Math.max(0, Math.round(sim * 10));
+      setScore(finalScore);
+      setTotalScore(prev => prev + finalScore);
+    };
+
+    recognition.onerror = (event) => {
+      setErrorMsg('Lỗi micro: ' + event.error);
+      setIsListening(false);
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    recognition.start();
+  };
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 space-y-8 w-full max-w-lg mx-auto">
+      <div className="text-center space-y-3">
+        <div className="mb-4">
+          <span className="text-sm font-black text-emerald-600 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-900/50 px-4 py-2 rounded-full tracking-widest">
+            CÂU {currentIdx + 1} / {shuffledWords.length}
+          </span>
+        </div>
+        <h3 className="text-2xl font-bold text-gray-700 dark:text-gray-200">Luyện phát âm chuẩn</h3>
+        <p className="text-gray-500 dark:text-gray-400 text-base">Nhấn vào Micro và đọc to rõ ràng từ tiếng Anh dưới đây</p>
+      </div>
+
+      <div className="bg-emerald-50/50 dark:bg-emerald-900/20 p-10 rounded-3xl border border-emerald-100 dark:border-emerald-800/50 w-full text-center relative shadow-sm">
+        <button 
+          onClick={() => speak(currentWord.word)}
+          className="absolute top-6 right-6 p-3 text-emerald-600 dark:text-emerald-400 bg-white dark:bg-gray-800 rounded-xl shadow-sm hover:bg-emerald-100 dark:hover:bg-gray-700 transition-colors"
+          title="Nghe âm mẫu"
+        >
+          <Volume2 size={24} />
+        </button>
+        
+        <h2 className="text-6xl font-black text-gray-900 dark:text-white mb-4 mt-4 tracking-tight">{capitalize(currentWord.word)}</h2>
+        <p className="text-emerald-600 dark:text-emerald-400 font-medium text-xl mb-10 bg-white dark:bg-gray-800 w-fit mx-auto px-4 py-1 rounded-lg border border-emerald-100 dark:border-emerald-800/50">{currentWord.phonetic}</p>
+        
+        <div className="flex justify-center mb-6">
+          <button
+            onClick={startListening}
+            disabled={isListening || score !== null || isSkipped}
+            className={`w-28 h-28 rounded-full flex items-center justify-center text-white transition-all shadow-xl ${
+              isListening 
+                ? 'bg-red-500 animate-pulse scale-110 shadow-red-200 dark:shadow-none' 
+                : (score !== null || isSkipped) ? 'bg-gray-300 dark:bg-gray-700' : 'bg-emerald-500 hover:bg-emerald-600 hover:scale-105 shadow-emerald-200 dark:shadow-none'
+            }`}
+          >
+            <Mic size={48} />
+          </button>
+        </div>
+        <p className={`text-base font-bold h-6 ${isListening ? 'text-red-500 dark:text-red-400' : 'text-gray-400 dark:text-gray-500'}`}>
+          {isListening ? 'Đang lắng nghe âm thanh...' : (score !== null || isSkipped) ? '' : 'Nhấn để thu âm'}
+        </p>
+
+        {errorMsg && (
+          <p className="text-red-500 dark:text-red-400 text-sm mt-6 font-medium bg-red-50 dark:bg-red-900/30 p-3 rounded-xl border border-red-100 dark:border-red-800/50">{errorMsg}</p>
+        )}
+
+        {!isListening && score === null && !isSkipped && (
+          <button onClick={() => setIsSkipped(true)} className="mt-4 text-gray-500 dark:text-gray-400 font-bold hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-800 dark:hover:text-gray-200 px-6 py-3 rounded-2xl transition-colors w-full border border-transparent hover:border-gray-200 dark:hover:border-gray-600">
+            Bỏ qua từ này
+          </button>
+        )}
+
+        {isSkipped && (
+          <div className="mt-8 pt-8 border-t border-emerald-200/50 dark:border-emerald-800/50 animate-fade-in text-center">
+            <p className="text-amber-600 dark:text-amber-400 font-bold text-lg bg-amber-50 dark:bg-amber-900/30 p-4 rounded-2xl border border-amber-100 dark:border-amber-800/50">Bạn đã bỏ qua. Hãy nghe kỹ lại âm mẫu để ghi nhớ nhé!</p>
+          </div>
+        )}
+
+        {score !== null && !isListening && (
+          <div className="mt-8 pt-8 border-t border-emerald-200/50 dark:border-emerald-800/50 animate-fade-in">
+            <div className="flex justify-center items-center gap-4 mb-4">
+              <div className={`text-7xl font-black ${score >= 8 ? 'text-green-500 dark:text-green-400' : score >= 5 ? 'text-amber-500 dark:text-amber-400' : 'text-red-500 dark:text-red-400'}`}>
+                {score}<span className="text-3xl text-gray-300 dark:text-gray-600">/10</span>
+              </div>
+            </div>
+            
+            <p className="text-gray-600 dark:text-gray-300 text-base mb-4 bg-white dark:bg-gray-800 p-3 rounded-xl border border-gray-100 dark:border-gray-700">
+              Hệ thống nghe được: <strong className="text-gray-900 dark:text-white text-lg">"{transcript}"</strong>
+            </p>
+            
+            {score === 10 ? (
+              <p className="text-green-600 dark:text-green-400 text-lg font-bold mt-2">Tuyệt vời! Bạn phát âm rất chuẩn xác.</p>
+            ) : (
+              <div className="text-amber-800 dark:text-amber-200 text-sm mt-2 bg-amber-100/50 dark:bg-amber-900/50 p-4 rounded-xl text-left font-medium border border-amber-200/50 dark:border-amber-800/50">
+                <span className="font-bold text-amber-600 dark:text-amber-400 uppercase text-xs tracking-wider block mb-1">Nhận xét từ hệ thống</span> 
+                Giọng bạn đang bị giống chữ <strong>"{transcript}"</strong> hơn. Hãy nhấn nghe lại âm mẫu và đọc theo thật chậm nhé!
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {(score !== null || isSkipped) && (
+        <button onClick={nextWord} className="w-full p-5 bg-gray-900 dark:bg-gray-700 text-white text-xl font-bold rounded-2xl hover:bg-gray-800 dark:hover:bg-gray-600 flex justify-center items-center gap-3 transition-colors shadow-lg mt-6 animate-fade-in">
+          {currentIdx + 1 === shuffledWords.length ? 'Hoàn thành bài tập! (Enter)' : 'Sang câu tiếp theo (Enter)'} <ArrowRight size={24} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ReadGame({ words }) {
+  const [shuffledWords, setShuffledWords] = useState(() => shuffleArray([...words]));
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [options, setOptions] = useState([]);
+  const [selectedOption, setSelectedOption] = useState(null);
+  const [status, setStatus] = useState('idle'); 
+  const [correctCount, setCorrectCount] = useState(0);
+  const [isFinished, setIsFinished] = useState(false);
+
+  useEffect(() => {
+    if (isFinished || !shuffledWords[currentIdx]) return;
+
+    const currentWord = shuffledWords[currentIdx];
+    const correctOpt = {
+      meaning: currentWord.shortMeaning || currentWord.meaning,
+      note: currentWord.customNote,
+      isCorrect: true
+    };
+    
+    const otherWords = words.filter(w => (w.shortMeaning || w.meaning) !== correctOpt.meaning);
+    
+    let uniqueWrongOptsMap = new Map();
+    otherWords.forEach(w => {
+      const m = w.shortMeaning || w.meaning;
+      if (!uniqueWrongOptsMap.has(m)) {
+        uniqueWrongOptsMap.set(m, { meaning: m, note: w.customNote, isCorrect: false });
+      }
+    });
+
+    let wrongOpts = shuffleArray(Array.from(uniqueWrongOptsMap.values())).slice(0, 3);
+    
+    const fallbackMeanings = [
+      "quả táo", "chạy bộ", "thông minh", "xinh đẹp", 
+      "cái bàn", "bầu trời", "hạnh phúc", "buồn bã",
+      "con mèo", "ngôi nhà", "nhanh nhẹn", "rực rỡ"
+    ];
+
+    let i = 0;
+    while (wrongOpts.length < 3 && i < fallbackMeanings.length) {
+      const fb = fallbackMeanings[i++];
+      if (fb !== correctOpt.meaning && !wrongOpts.find(o => o.meaning === fb)) {
+        wrongOpts.push({ meaning: fb, note: null, isCorrect: false });
+      }
+    }
+
+    setOptions(shuffleArray([correctOpt, ...wrongOpts]));
+    setSelectedOption(null);
+    setStatus('idle');
+  }, [currentIdx, words, shuffledWords, isFinished]);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Enter' && status !== 'idle') {
+        e.preventDefault();
+        nextWord();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [status, currentIdx, shuffledWords.length]);
+
+  if (isFinished) {
+    const score10 = Math.round((correctCount / words.length) * 10);
+    return <GameFinished score10={score10} onRestart={() => { 
+      setShuffledWords(shuffleArray([...words])); 
+      setCurrentIdx(0); 
+      setCorrectCount(0);
+      setIsFinished(false); 
+      setStatus('idle'); 
+    }} />;
+  }
+
+  const currentWord = shuffledWords[currentIdx];
+
+  const handleSelect = (opt) => {
+    if (status !== 'idle') return; 
+    setSelectedOption(opt);
+    
+    if (opt.isCorrect) {
+      setStatus('correct');
+      setCorrectCount(prev => prev + 1);
+    } else {
+      setStatus('wrong');
+    }
+  };
+
+  const skipWord = () => {
+    setStatus('skipped');
+  }
+
+  const nextWord = () => {
+    if (currentIdx + 1 < shuffledWords.length) {
+      setCurrentIdx((prev) => prev + 1);
+    } else {
+      setIsFinished(true);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 w-full max-w-2xl mx-auto space-y-8">
+      <div className="text-center space-y-3 mb-2 w-full">
+        <div className="mb-4">
+          <span className="text-sm font-black text-amber-600 dark:text-amber-400 bg-amber-100 dark:bg-amber-900/50 px-4 py-2 rounded-full tracking-widest">
+            CÂU {currentIdx + 1} / {shuffledWords.length}
+          </span>
+        </div>
+        <h3 className="text-2xl font-bold text-gray-700 dark:text-gray-200">Trắc nghiệm nhanh</h3>
+        <p className="text-gray-500 dark:text-gray-400 text-base">Từ tiếng Anh này mang ý nghĩa gì?</p>
+      </div>
+
+      <div className="bg-amber-50 dark:bg-amber-900/20 p-10 rounded-3xl border border-amber-100 dark:border-amber-800/50 w-full text-center relative shadow-sm">
+        <button 
+          onClick={() => speak(currentWord.word)}
+          className="absolute top-6 right-6 p-3 text-amber-600 dark:text-amber-400 bg-white dark:bg-gray-800 rounded-xl hover:bg-amber-100 dark:hover:bg-gray-700 transition-colors shadow-sm"
+          title="Nghe phát âm"
+        >
+          <Volume2 size={24} />
+        </button>
+        <h2 className="text-6xl font-black text-amber-600 dark:text-amber-400 mb-4 tracking-tight">{capitalize(currentWord.word)}</h2>
+        {currentWord.phonetic && <p className="text-amber-700 dark:text-amber-300 font-medium text-xl bg-amber-100/50 dark:bg-amber-900/50 w-fit mx-auto px-4 py-1 rounded-lg border border-amber-200/50 dark:border-amber-700/50">{currentWord.phonetic}</p>}
+      </div>
+
+      <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4">
+        {options.map((opt, idx) => {
+          let btnClass = "w-full p-5 rounded-2xl border-2 transition-all text-left flex items-start gap-4 ";
+          
+          if (status === 'idle') {
+            btnClass += "border-gray-100 dark:border-gray-700 bg-white dark:bg-gray-800 hover:border-amber-400 dark:hover:border-amber-500 hover:bg-amber-50 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 active:scale-95 shadow-sm hover:shadow-md";
+          } else {
+            if (opt.isCorrect) {
+              btnClass += "border-green-500 dark:border-green-600 bg-green-50 dark:bg-green-900/30 text-green-800 dark:text-green-300 shadow-md"; 
+            } else if (opt === selectedOption && status === 'wrong') {
+              btnClass += "border-red-500 dark:border-red-600 bg-red-50 dark:bg-red-900/30 text-red-800 dark:text-red-300 shadow-md"; 
+            } else {
+              btnClass += "border-gray-50 dark:border-gray-800 bg-gray-50 dark:bg-gray-800 text-gray-400 dark:text-gray-500 opacity-50"; 
+            }
+          }
+
+          return (
+            <button 
+              key={idx}
+              onClick={() => handleSelect(opt)}
+              disabled={status !== 'idle'}
+              className={btnClass}
+            >
+              <span className={`w-10 h-10 flex items-center justify-center rounded-xl text-lg font-black shrink-0 ${
+                status === 'idle' ? 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400' : 
+                opt.isCorrect ? 'bg-green-200 dark:bg-green-800 text-green-900 dark:text-green-100' :
+                opt === selectedOption ? 'bg-red-200 dark:bg-red-800 text-red-900 dark:text-red-100' : 'bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500'
+              }`}>
+                {String.fromCharCode(65 + idx)}
+              </span>
+              <div className="flex-1 text-left flex flex-col pt-1">
+                <span className="font-bold text-lg leading-snug">{capitalize(opt.meaning)}</span>
+                {opt.note && <span className="text-amber-600 dark:text-amber-400 font-medium text-sm mt-1 bg-amber-100/30 dark:bg-amber-900/30 w-fit px-2 py-0.5 rounded border border-amber-100/50 dark:border-amber-800/50">(Ghi chú: {opt.note})</span>}
+              </div>
+              
+              {status !== 'idle' && opt.isCorrect && <Check size={24} className="text-green-600 dark:text-green-400 shrink-0 mt-1" />}
+              {status === 'wrong' && opt === selectedOption && <X size={24} className="text-red-600 dark:text-red-400 shrink-0 mt-1" />}
+            </button>
+          );
+        })}
+      </div>
+
+      {status === 'idle' && (
+        <button onClick={skipWord} className="w-full mt-4 p-4 text-gray-500 dark:text-gray-400 font-bold hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-800 dark:hover:text-gray-200 rounded-2xl transition-colors">
+          Bỏ qua câu này
+        </button>
+      )}
+
+      {status !== 'idle' && (
+        <div className="w-full animate-fade-in mt-6">
+          <button 
+            onClick={nextWord} 
+            className={`w-full p-5 text-xl font-bold rounded-2xl flex items-center justify-center gap-3 text-white transition-all shadow-lg active:scale-95 ${
+              status === 'correct' ? 'bg-green-500 dark:bg-green-600 hover:bg-green-600 dark:hover:bg-green-500 shadow-green-200 dark:shadow-none' : 'bg-amber-500 dark:bg-amber-600 hover:bg-amber-600 dark:hover:bg-amber-500 shadow-amber-200 dark:shadow-none'
+            }`}
+          >
+            {currentIdx + 1 === shuffledWords.length ? 'Đã hoàn thành vòng tập! (Enter)' : (status === 'correct' ? 'Tuyệt vời! Câu tiếp theo (Enter)' : 'Đã hiểu! Câu tiếp theo (Enter)')} <ArrowRight size={24} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WriteGame({ words }) {
+  const [shuffledWords, setShuffledWords] = useState(() => shuffleArray([...words]));
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [input, setInput] = useState('');
+  const [status, setStatus] = useState('idle'); 
+  const [correctCount, setCorrectCount] = useState(0);
+  const [isFinished, setIsFinished] = useState(false);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (status === 'idle' && inputRef.current) {
+      inputRef.current.focus();
+    }
+  }, [currentIdx, status]);
+
+  // Thêm sự kiện lắng nghe toàn màn hình cho phím Enter
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Enter' && status !== 'idle') {
+        e.preventDefault();
+        nextWord();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [status, currentIdx, shuffledWords.length]);
+
+  if (isFinished) {
+    const score10 = Math.round((correctCount / words.length) * 10);
+    return <GameFinished score10={score10} onRestart={() => { 
+      setShuffledWords(shuffleArray([...words])); 
+      setCurrentIdx(0);
+      setCorrectCount(0);
+      setIsFinished(false); 
+      setStatus('idle'); 
+      setInput(''); 
+    }} />;
+  }
+
+  const currentWord = shuffledWords[currentIdx];
+
+  const checkAnswer = (e) => {
+    e.preventDefault();
+    if (status === 'correct' || status === 'skipped') {
+      nextWord();
+      return;
+    }
+
+    if (input.trim().toLowerCase() === currentWord.word.toLowerCase()) {
+      setStatus('correct');
+      setCorrectCount(prev => prev + 1);
+    } else {
+      setStatus('wrong');
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  };
+
+  const skipWord = () => {
+    setStatus('skipped');
+  }
+
+  const nextWord = () => {
+    setInput('');
+    setStatus('idle');
+    if (currentIdx + 1 < shuffledWords.length) {
+      setCurrentIdx((prev) => prev + 1);
+    } else {
+      setIsFinished(true);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 space-y-8 w-full max-w-lg mx-auto">
+      <div className="text-center w-full">
+        <div className="mb-6">
+          <span className="text-sm font-black text-purple-600 dark:text-purple-400 bg-purple-100 dark:bg-purple-900/50 px-4 py-2 rounded-full tracking-widest">
+            CÂU {currentIdx + 1} / {shuffledWords.length}
+          </span>
+        </div>
+        <div className="bg-purple-50/50 dark:bg-purple-900/20 p-10 rounded-3xl border border-purple-100 dark:border-purple-800/50 shadow-sm relative">
+          <div className="absolute -top-4 left-1/2 -translate-x-1/2 bg-purple-500 dark:bg-purple-600 text-white text-xs font-black uppercase tracking-widest px-4 py-1.5 rounded-full shadow-md">
+            Luyện gõ từ
+          </div>
+          <p className="text-gray-900 dark:text-white text-2xl font-bold mt-4 leading-relaxed">
+            "{currentWord.shortMeaning || currentWord.meaning}"
+          </p>
+          {currentWord.customNote && (
+            <p className="text-amber-700 dark:text-amber-300 font-medium text-base mt-4 bg-amber-100/50 dark:bg-amber-900/30 p-3 rounded-xl border border-amber-200/50 dark:border-amber-800/50 inline-block">
+              <span className="font-black text-amber-600 dark:text-amber-500 uppercase text-xs tracking-wider block mb-1">Ghi chú</span> 
+              {currentWord.customNote}
+            </p>
+          )}
+        </div>
+      </div>
+
+      <form onSubmit={checkAnswer} className="w-full space-y-5">
+        <input
+          ref={inputRef}
+          type="text"
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (status === 'wrong') setStatus('idle');
+          }}
+          placeholder="Nhập từ tiếng Anh tương ứng..."
+          className={`w-full p-5 text-center text-2xl font-bold rounded-2xl border-4 outline-none transition-colors shadow-inner bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+            status === 'wrong' ? 'border-red-400 dark:border-red-600 focus:border-red-500' : 'border-gray-100 dark:border-gray-600 focus:border-purple-500 dark:focus:border-purple-400'
+          }`}
+          disabled={status === 'correct' || status === 'skipped'}
+        />
+        
+        {status === 'idle' && (
+          <div className="flex gap-3">
+            <button type="submit" className="flex-1 p-5 bg-gray-900 dark:bg-gray-600 text-white text-xl font-bold rounded-2xl hover:bg-gray-800 dark:hover:bg-gray-500 transition-colors shadow-lg">
+              Kiểm tra
+            </button>
+            <button type="button" onClick={skipWord} className="px-6 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 text-xl font-bold rounded-2xl hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
+              Bỏ qua
+            </button>
+          </div>
+        )}
+        
+        {status === 'correct' && (
+          <div className="animate-fade-in space-y-5 text-center">
+            <p className="text-green-600 dark:text-green-400 font-bold text-xl flex items-center justify-center gap-2 bg-green-50 dark:bg-green-900/30 p-4 rounded-2xl border border-green-100 dark:border-green-800/50">
+              <Check size={28} /> Hoàn hảo! ({capitalize(currentWord.word)})
+            </p>
+            <button type="button" onClick={nextWord} className="w-full p-5 bg-purple-600 dark:bg-purple-500 text-white text-xl font-bold rounded-2xl hover:bg-purple-700 dark:hover:bg-purple-600 transition-colors shadow-lg shadow-purple-200 dark:shadow-none">
+              {currentIdx + 1 === shuffledWords.length ? 'Hoàn thành bài tập! (Enter)' : 'Sang câu tiếp theo (Enter)'}
+            </button>
+          </div>
+        )}
+
+        {status === 'wrong' && (
+          <p className="text-red-500 dark:text-red-400 font-bold text-lg text-center flex items-center justify-center gap-2 animate-shake bg-red-50 dark:bg-red-900/30 p-4 rounded-2xl border border-red-100 dark:border-red-800/50">
+            <X size={24} /> Gõ sai rồi, xem kĩ lại gợi ý và thử lại nhé!
+          </p>
+        )}
+
+        {status === 'skipped' && (
+          <div className="animate-fade-in space-y-5 text-center">
+            <p className="text-amber-600 dark:text-amber-400 font-bold text-xl flex items-center justify-center gap-2 bg-amber-50 dark:bg-amber-900/30 p-4 rounded-2xl border border-amber-100 dark:border-amber-800/50">
+              <X size={28} /> Đã bỏ qua. Đáp án đúng là: {capitalize(currentWord.word)}
+            </p>
+            <button type="button" onClick={nextWord} className="w-full p-5 bg-amber-500 dark:bg-amber-600 text-white text-xl font-bold rounded-2xl hover:bg-amber-600 dark:hover:bg-amber-500 transition-colors shadow-lg shadow-amber-200 dark:shadow-none">
+              {currentIdx + 1 === shuffledWords.length ? 'Hoàn thành bài tập! (Enter)' : 'Sang câu tiếp theo (Enter)'}
+            </button>
+          </div>
+        )}
+      </form>
+    </div>
+  );
+}
+
+// --- CÁC COMPONENT PHỤ TRỢ ---
+
+function SidebarButton({ icon, label, active, onClick, badge }) {
+  return (
+    <button
+      onClick={onClick}
+      className={`w-full flex items-center gap-4 p-4 rounded-2xl transition-all duration-200 ${
+        active 
+          ? 'bg-indigo-50 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-400 shadow-sm border border-indigo-100 dark:border-indigo-800/50' 
+          : 'text-gray-500 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700 hover:text-gray-900 dark:hover:text-gray-200 font-medium border border-transparent'
+      }`}
+    >
+      <div className={`${active ? 'text-indigo-600 dark:text-indigo-400' : 'text-gray-400 dark:text-gray-500'}`}>
+        {icon}
+      </div>
+      <span className={`flex-1 text-left text-base ${active ? 'font-black' : 'font-semibold'}`}>{label}</span>
+      {badge > 0 && (
+        <span className="bg-pink-500 dark:bg-pink-600 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-sm">
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function NavButton({ icon, label, active, onClick, badge }) {
+  return (
+    <button 
+      onClick={onClick}
+      className={`relative flex flex-col items-center justify-center w-20 p-2 rounded-xl transition-all duration-200 ${
+        active ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/50' : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'
+      }`}
+    >
+      {icon}
+      <span className={`text-[10px] mt-1 font-medium ${active ? 'font-bold' : ''}`}>{label}</span>
+      {badge > 0 && (
+        <span className="absolute top-1 right-2 bg-pink-500 dark:bg-pink-600 text-white text-[10px] font-bold w-4 h-4 flex items-center justify-center rounded-full border border-white dark:border-gray-800">
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function ReviewOptionCard({ icon, title, desc, onClick, color }) {
+  return (
+    <button 
+      onClick={onClick}
+      className={`flex flex-col items-center text-center p-6 md:p-8 rounded-3xl border-2 transition-all hover:scale-105 active:scale-95 ${color}`}
+    >
+      <div className="mb-4 bg-white dark:bg-gray-800 p-4 rounded-2xl shadow-sm">{icon}</div>
+      <h3 className="font-black text-gray-800 dark:text-gray-100 text-xl md:text-2xl">{title}</h3>
+      <p className="text-sm text-gray-500 dark:text-gray-400 mt-2 font-medium">{desc}</p>
+    </button>
+  );
+}
+
+const styles = `
+  .perspective-1000 { perspective: 1000px; }
+  .transform-style-3d { transform-style: preserve-3d; }
+  .backface-hidden { backface-visibility: hidden; }
+  .rotate-y-180 { transform: rotateY(180deg); }
+  
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+  
+  @keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-5px); }
+    75% { transform: translateX(5px); }
+  }
+  .animate-shake { animation: shake 0.4s ease-in-out; }
+
+  .pb-safe { padding-bottom: env(safe-area-inset-bottom, 12px); }
+`;
+
+if (typeof document !== 'undefined') {
+  const styleSheet = document.createElement("style");
+  styleSheet.innerText = styles;
+  document.head.appendChild(styleSheet);
+}
